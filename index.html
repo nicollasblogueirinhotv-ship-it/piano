@@ -220,7 +220,7 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
     metronome: false, metroVol: 0.6, countIn: true, accompaniment: true,
     fallTime: 3.2, fitSong: true, keyCount: 0, fullKeyboard: false,
     handRColor: '#ffb43c', handLColor: '#3fd9cc', touchVelocity: false, haptics: true,
-    a4: 440, latencyMs: 0, micLatencyMs: 90, micSensitivity: 0.55, micGuide: true,
+    a4: 440, latencyMs: 0, micLatencyMs: 90, micSensitivity: 0.55, micGuide: true, micMono: true,
     dailyGoalMin: 10, reducedMotion: false, showFingers: true, hitFx: true,
   };
   const settings = PA.settings = new Emitter();
@@ -1425,7 +1425,53 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
     };
   }
 
+  /* Modo "Uma nota": acompanha só a altura que está soando (YIN). Como mede o período da onda inteira,
+   * um harmônico isolado não vira uma segunda nota. */
+  const MONO = { frames: 3, prob: 0.72, minRms: 0.003, rise: 1.3, gap: 0.13, settle: 0.09 };
+  function newMono() {
+    let cur = null, since = 0, cand = null, run = 0, quiet = 0, onset = -9, last = -9, floor = null;
+    const hist = [];
+    return {
+      cfg: MONO,
+      get note() { return cur; },
+      reset() { cur = cand = null; run = quiet = 0; },
+      update(buf, sr, t, a4) {
+        const ev = [], n = 2048;
+        let a = 0, e = 0;
+        for (let i = buf.length - n; i < buf.length; i++) { a += buf[i] * buf[i]; const d = buf[i] - 0.95 * buf[i - 1]; e += d * d; }
+        a = Math.sqrt(a / n); e = Math.sqrt(e / n);
+        floor = floor == null ? Math.min(a, 0.01) : a < floor ? a : Math.min(floor * 1.01 + 1e-6, 0.02);
+        const sens = PA.settings.get('micSensitivity');
+        const gate = Math.max(MONO.minRms * Math.max(0.3, 1 + (0.55 - sens) * 2.5), floor * 3);
+        const attack = hist.length && a > gate && e > MONO.rise * Math.min(...hist);
+        if (attack) onset = t;
+        hist.push(e); if (hist.length > 4) hist.shift();
+        const off = () => { if (cur != null) ev.push({ type: 'off', midi: cur, t, dur: t - since }); cur = null; };
+        if (a < gate * 0.7) { if (++quiet >= 4) { off(); cand = null; run = 0; } return { ev, rms: a, cents: 0 }; }
+        quiet = 0;
+        const y = PA.pitch.yin(buf.subarray(buf.length - 4096), sr, { fmin: 55, fmax: 2200 });
+        if (!y.freq || y.prob < MONO.prob) return { ev, rms: a, cents: 0 };
+        const exact = 69 + 12 * Math.log2(y.freq / (a4 || 440)), m = Math.round(exact);
+        if (m === cand) run++; else { cand = m; run = 1; }
+        /* saltos grandes (som de transição entre duas notas) precisam de mais confirmação */
+        const need = cur != null && Math.abs(m - cur) >= 19 ? MONO.frames + 2 : MONO.frames;
+        if (run >= need) {
+          const harmonicOfCur = cur != null && [12, 19, 24, 28].includes(m - cur) && onset <= last + 0.05;
+          if (m !== cur && !harmonicOfCur && t - onset < 0.6) {
+            off(); cur = m; since = last = t; ev.push({ type: 'on', midi: m, t, db: 0, cents: (exact - m) * 100, fresh: true });
+          /* mesma nota de novo: espera a batida "assentar", para não confundir com o começo da próxima */
+          } else if (m === cur && onset > last + MONO.gap && t - onset >= MONO.settle) {
+            last = t; ev.push({ type: 'on', midi: m, t, db: 0, cents: (exact - m) * 100, fresh: false });
+          }
+        }
+        return { ev, rms: a, cents: (exact - m) * 100 };
+      },
+    };
+  }
+
   class Mic extends PA.Emitter {
+    newMono() { return newMono(); }
+
     newFilter() { return newFilter(); }
 
     constructor() {
@@ -1466,7 +1512,7 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
         this.buf = new Float32Array(FRAME);
         this.det = new PA.pitch.Detector(ctx.sampleRate, { a4: PA.settings.get('a4'), minS: this._minS(), rmsGate: this.gate || undefined });
         this.det.setHints(this.hints);
-        this.tracker.reset(); this.frames = 0; this.filter = newFilter();
+        this.tracker.reset(); this.frames = 0; this.filter = newFilter(); this.mono = newMono(); this.wasMono = false;
         this._set('on');
         this._loop();
         return true;
@@ -1500,6 +1546,17 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
       const t0 = root.performance.now();
       try {
         this.an.getFloatTimeDomainData(this.buf);
+        /* uma nota por vez: escolhido nos Ajustes/Ouvir, e nunca quando a música pede um acorde */
+        const single = PA.settings.get('micMono') !== false && !(this.hints && this.hints.size > 1);
+        if (single !== this.wasMono) { const now = PA.audio.now(); if (single) this.tracker.flush(now); else if (this.mono.note != null) { this.emit('off', { midi: this.mono.note, t: now }); this.mono.reset(); } this.wasMono = single; }
+        if (single) {
+          const t = PA.audio.now() - PA.settings.get('micLatencyMs') / 1000;
+          const m = this.mono.update(this.buf, this.ctx.sampleRate, t, this.det.cfg.a4);
+          this.rms = m.rms; this.level = Math.min(1, Math.sqrt(m.rms) * 2.2);
+          this.notes = this.mono.note == null ? [] : [{ midi: this.mono.note, cents: m.cents }];
+          for (const ev of m.ev) this.emit(ev.type, ev);
+          this.emit('frame', { notes: this.notes, rms: m.rms });
+        } else {
         this.det.cfg.minS = this._minS();
         const r = this.det.analyze(this.buf, { full: false });
         const t = PA.audio.now() - PA.settings.get('micLatencyMs') / 1000;
@@ -1512,6 +1569,7 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
           this.emit('on', { type: 'on', midi, t, db: 0, cents: 0, fresh: false });
         }
         this.emit('frame', r);
+        }
       } catch (e) { console.warn('mic', e); }
       this.cost = this.cost * 0.9 + (root.performance.now() - t0) * 0.1;
       this.timer = setTimeout(() => this._loop(), Math.max(8, 30 - (root.performance.now() - t0)));
@@ -2453,7 +2511,9 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
           btn('Aprender a tocar', () => { PA.songs.save(song); app.go('song', song.id); }, 'btn wide'));
       } catch (err) { console.warn(err); out.textContent = 'Não consegui abrir esse áudio. Tente WAV, MP3 ou M4A.'; }
     } });
-    main.append(h('h2', {}, 'Ouvir meu piano'), note, meter, cents, lv, mic);
+    main.append(h('h2', {}, 'Ouvir meu piano'), note, meter, cents, lv, mic,
+      h('div', { class: 'row' }, seg([[true, 'Uma nota'], [false, 'Acordes']], S.get('micMono') !== false, v => S.set('micMono', v))),
+      h('p', { class: 'hint' }, '"Uma nota" evita notas fantasmas. Use "Acordes" só quando tocar várias teclas juntas.'));
     const roll = rising(main);
     app.roll = roll;
     main.append(
