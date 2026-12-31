@@ -1327,7 +1327,7 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
         } else {
           if (n.db < s.min) s.min = n.db;
           if (n.db > s.peak) s.peak = n.db;
-          if (n.db - s.min >= o.restrikeDb && t - s.last >= o.restrikeGap) {
+          if ((this.canRestrike === undefined || (this.canRestrike && n.midi < 52)) && n.db - s.min >= o.restrikeDb && t - s.last >= o.restrikeGap) {
             s.last = t; s.min = n.db; s.peak = n.db;
             ev.push({ type: 'on', midi: n.midi, t, db: n.db, cents: n.cents, fresh: false });
           }
@@ -1369,11 +1369,69 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
   const hasDom = typeof root.navigator !== 'undefined' && typeof root.document !== 'undefined';
   const FRAME = 16384;
 
+  /* Antifantasma: nota nova só vale logo depois de uma batida (ataque) audível e se não for eco/harmônico de outra.
+   * Notas esperadas pela música (hints) sempre passam. */
+  const HARMONICS = [12, 19, 24, 28, 31, 34, 36];
+  const CFG = { rise: 1.4, window: 0.4, minRms: 0.003, floorK: 3, range: 18, harm: 4, again: 1.45, gap: 0.14, minLevel: 0.0008, needOnset: false };
+  function newFilter() {
+    let floor = null, onset = -9;
+    const hist = [];
+    const tones = new Map();                        // midi → { h: últimos níveis, last: última batida }
+    /* força da fundamental nos últimos 43 ms (Goertzel com janela de Hann) */
+    const level = (buf, sr, f) => {
+      const n = 2048, from = buf.length - n, c = 2 * Math.cos(2 * Math.PI * f / sr);
+      let s1 = 0, s2 = 0;
+      for (let i = 0; i < n; i++) { const s0 = buf[from + i] * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / n)) + c * s1 - s2; s2 = s1; s1 = s0; }
+      return Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - c * s1 * s2)) / n;
+    };
+    return {
+      cfg: CFG,
+      get onset() { return onset; },
+      /* notas que já soam e acabaram de ser tocadas de novo (a janela longa não percebe batidas rápidas) */
+      restrikes(active, buf, sr, t, a4) {
+        const out = [];
+        for (const k of tones.keys()) if (!active.has(k)) tones.delete(k);
+        for (const midi of active.keys()) {
+          if (midi < 52) continue;                  // graves: resolução insuficiente nesta janela
+          const v = level(buf, sr, (a4 || 440) * Math.pow(2, (midi - 69) / 12));
+          let s = tones.get(midi);
+          if (!s) tones.set(midi, s = { h: [], last: t });
+          if (s.h.length && (!CFG.needOnset || t - onset < 0.07) && t - s.last > CFG.gap && v > CFG.again * Math.min(...s.h) && v > CFG.minLevel) { s.last = t; s.h.length = 0; out.push(midi); }
+          s.h.push(v); if (s.h.length > 4) s.h.shift();
+        }
+        return out;
+      },
+      apply(notes, buf, sr, t, active, hints) {
+        const n = 2048, from = buf.length - n;
+        let a = 0, e = 0;
+        for (let i = from; i < buf.length; i++) { a += buf[i] * buf[i]; const d = buf[i] - 0.95 * buf[i - 1]; e += d * d; }
+        a = Math.sqrt(a / n); e = Math.sqrt(e / n);
+        floor = floor == null ? Math.min(a, 0.01) : a < floor ? a : Math.min(floor * 1.01 + 1e-6, 0.02);
+        /* sensibilidade dos Ajustes: mais baixa = precisa de um som mais forte */
+        const sens = PA.settings ? PA.settings.get('micSensitivity') : 0.55;
+        const gate = Math.max(CFG.minRms * Math.max(0.3, 1 + (0.55 - sens) * 2.5), floor * CFG.floorK);
+        if (hist.length && a > gate && e > CFG.rise * Math.min(...hist)) onset = t;
+        hist.push(e); if (hist.length > 4) hist.shift();
+        let max = -999;
+        for (const nt of notes) if (nt.db > max) max = nt.db;
+        const sounding = new Map(active);
+        for (const nt of notes) sounding.set(nt.midi, nt);
+        return notes.filter(nt => {
+          if ((hints && hints.has(nt.midi)) || active.has(nt.midi)) return true;
+          if (t - onset > CFG.window || nt.db < max - CFG.range) return false;
+          return !HARMONICS.some(k => { const L = sounding.get(nt.midi - k); return L && nt.db < L.db + CFG.harm; });
+        });
+      },
+    };
+  }
+
   class Mic extends PA.Emitter {
+    newFilter() { return newFilter(); }
+
     constructor() {
       super();
       this.state = 'idle'; this.error = ''; this.rms = 0; this.level = 0; this.notes = [];
-      this.det = null; this.tracker = new PA.Tracker(); this.hints = null;
+      this.det = null; this.tracker = new PA.Tracker({ onFrames: 3, restrikeDb: 9 }); this.hints = null;
       this.cost = 0; this.stream = null; this.timer = 0; this.floor = 0;
       this.tracker.on('on', e => this.emit('on', e));
       this.tracker.on('off', e => this.emit('off', e));
@@ -1408,7 +1466,7 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
         this.buf = new Float32Array(FRAME);
         this.det = new PA.pitch.Detector(ctx.sampleRate, { a4: PA.settings.get('a4'), minS: this._minS(), rmsGate: this.gate || undefined });
         this.det.setHints(this.hints);
-        this.tracker.reset(); this.frames = 0;
+        this.tracker.reset(); this.frames = 0; this.filter = newFilter();
         this._set('on');
         this._loop();
         return true;
@@ -1445,9 +1503,14 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
         this.det.cfg.minS = this._minS();
         const r = this.det.analyze(this.buf, { full: false });
         const t = PA.audio.now() - PA.settings.get('micLatencyMs') / 1000;
+        r.notes = this.filter.apply(r.notes, this.buf, this.ctx.sampleRate, t, this.tracker.active(), this.hints);
         this.rms = r.rms; this.notes = r.notes;
+        this.tracker.canRestrike = t - this.filter.onset < 0.3;
         this.level = Math.min(1, Math.sqrt(r.rms) * 2.2);
         this.tracker.update(r.notes, t, this.hints);
+        for (const midi of this.filter.restrikes(this.tracker.active(), this.buf, this.ctx.sampleRate, t, this.det.cfg.a4)) {
+          this.emit('on', { type: 'on', midi, t, db: 0, cents: 0, fresh: false });
+        }
         this.emit('frame', r);
       } catch (e) { console.warn('mic', e); }
       this.cost = this.cost * 0.9 + (root.performance.now() - t0) * 0.1;
@@ -1482,9 +1545,9 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
     /* x: Float32Array mono. Retorna { events:[{midi,t,dur,db}], hopSec } */
     async analyzeBuffer(x, sr, o) {
       o = o || {};
-      const det = new PA.pitch.Detector(sr, { a4: PA.settings.get('a4'), minS: o.minS || 1.5 });
+      const det = new PA.pitch.Detector(sr, { a4: PA.settings.get('a4'), minS: o.minS || 1.5 }), filt = newFilter();
       if (o.hints) det.setHints(o.hints);
-      const tr = new PA.Tracker({ onFrames: 3, onFramesOther: 3, offFrames: 3 }), notes = [], open = new Map();
+      const tr = new PA.Tracker({ onFrames: 3, onFramesOther: 3, offFrames: 3, restrikeDb: 9 }), notes = [], open = new Map();
       const hop = Math.round(sr * (o.hop || 0.035)), lag = o.lag != null ? o.lag : 0.07;
       let peak = 0;
       for (let i = 0; i < x.length; i += 4) { const a = Math.abs(x[i]); if (a > peak) peak = a; }
@@ -1500,7 +1563,11 @@ canvas.board { position: absolute; inset: 0; width: 100%; height: 100%; touch-ac
         for (let i = from, j = FRAME - (e - from); i < e; i++, j++) buf[j] = x[i] * g;
         const r = det.analyze(buf, { full: true });
         const t = e / sr - lag;
-        for (const ev of tr.update(r.notes, t)) {
+        r.notes = filt.apply(r.notes, buf, sr, t, tr.active(), o.hints);
+        tr.canRestrike = t - filt.onset < 0.3;
+        const evs = tr.update(r.notes, t);
+        for (const midi of filt.restrikes(tr.active(), buf, sr, t, det.cfg.a4)) evs.push({ type: 'on', midi, t, db: 0 });
+        for (const ev of evs) {
           if (ev.type === 'on') { if (open.has(ev.midi)) this._close(notes, open, ev.midi, ev.t); open.set(ev.midi, { t: Math.max(0, ev.t), db: ev.db }); }
           else this._close(notes, open, ev.midi, ev.t);
         }
